@@ -1,0 +1,9 @@
+/build/
+/runtime/
+/models/
+/Dictate.exe
+/Dictate-stage.exe
+*.wav
+*.bak
+*.obj
+*.part
