@@ -18,7 +18,7 @@ powershell.exe -NoProfile -File .\build.ps1 -Test
 A waveform icon appears in the system tray. Your microphone stays off until you start a recording. Right-click the icon to quit. Dictate does not add itself to Windows startup.
 
 1. Click in the chat box or Codex prompt where you want the text. Select any words you want to replace.
-2. Tap **F4** and release the key. A small blue waveform appears at the top center of the screen containing your focused app. The bars rise and fall with your voice.
+2. Tap **F4** and release the key. Start speaking when the blue dots appear at the top center of the screen containing your focused app. They appear after the microphone starts. The bars rise and fall with your voice.
 3. Words appear in small batches as you speak. Tap **F4** again and release to insert the remaining words.
 4. Review the inserted text. You decide when to send it.
 
@@ -41,6 +41,8 @@ Standard fields receive Unicode keyboard input directly. Herdr and Windows Termi
 ## Local processing
 
 Audio stays in the local recording process. The focused application receives words during recording. Dictate writes no audio or transcript files in normal use, and no terminal launches. The receiving application or third-party clipboard tools can have their own history. The recording process exits after each prompt to release model memory.
+
+The recording process and file tests ask Windows to disable execution speed throttling for their own process. This can reduce lag on battery and may increase power use during dictation. The idle tray and system power plan stay unchanged. If Windows declines the request, Dictate continues with default scheduling.
 
 If the waveform stays flat, check Windows Settings > System > Sound > Input. Make sure desktop apps have access under Privacy & security > Microphone. Hover over the tray icon for the shortcut or the most recent error.
 

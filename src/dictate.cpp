@@ -376,6 +376,11 @@ int wmain(int argc,wchar_t** argv) {
         auto wav=(mode==L"--wav" || paced) && argc==3 ? fs::absolute(argv[2]) : fs::path();
         fs::current_path(exe.parent_path());
         if (argc==1) return tray::App(exe).run();
+        // Only the short-lived worker and file tests need interactive speed.
+        // If Windows declines the hint, keep its default scheduling policy.
+        PROCESS_POWER_THROTTLING_STATE power{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                              PROCESS_POWER_THROTTLING_EXECUTION_SPEED,0};
+        SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&power,sizeof power);
         if (argc==2 && mode==L"--check") {
             Session test;
             std::cout<<modelName<<" ready in "<<test.loadMs<<" ms. RAM "<<memory()<<".\n";

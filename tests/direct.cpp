@@ -45,8 +45,18 @@ void waveformChecks() {
     auto overlay=CreateWindowExW(style,L"STATIC",L"",WS_POPUP,0,0,0,0,
                                  nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     assert(overlay);
-    tray::WaveSurface surface;
-    surface.place(overlay,focus);
+    tray::App app(L"");
+    app.window=overlay;
+    Channel c{};
+    c.target.window=focus;
+    app.updateWave(c);
+    assert(!IsWindowVisible(overlay));
+    c.phase=Listening;
+    c.cancel=1;
+    app.updateWave(c);
+    assert(!IsWindowVisible(overlay));
+    c.cancel=0;
+    app.updateWave(c);
     RECT actual{};
     GetWindowRect(overlay,&actual);
     MONITORINFO screen{sizeof screen};
@@ -54,8 +64,10 @@ void waveformChecks() {
     auto expected=tray::Wave::bounds(screen.rcWork,GetDpiForWindow(overlay));
     assert(EqualRect(&actual,&expected) && GetForegroundWindow()==focus);
     assert(GetWindowTextLengthW(overlay)==0 && IsWindowVisible(overlay));
-    surface.wave.advance(1024,85,true);
-    surface.draw(overlay);
+    c.samples=1024;
+    c.level=85;
+    app.updateWave(c);
+    assert(app.surface.wave.heights[tray::Wave::radius]>0);
     DestroyWindow(overlay);
     std::cout<<"Passed top-center placement, DPI, transparency, audio response, silence and focus tests.\n";
 }

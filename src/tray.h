@@ -62,7 +62,6 @@ struct App {
         active=std::move(worker);
         esc=RegisterHotKey(window,cancel,MOD_NOREPEAT,VK_ESCAPE)!=FALSE;
         tip(hint);
-        surface.place(window,target.window);
         if (!SetTimer(window,refresh,32,nullptr)) throw Error("Cannot update waveform.");
     }
     void end(DWORD code) {
@@ -85,6 +84,16 @@ struct App {
         default: tip(L"Dictate | Check the model and runtime files.");
         }
     }
+    void updateWave(const Channel& c) {
+        bool listening=c.phase==Listening && !c.stop && !c.cancel;
+        // The dots are the cue to speak. Wait for waveInStart to succeed,
+        // even when accessibility checks or device startup take a while.
+        if (!IsWindowVisible(window)) {
+            if (!listening) return;
+            surface.place(window,c.target.window);
+        }
+        if (surface.wave.advance(c.samples,c.level,listening)) surface.draw(window);
+    }
     void tick() {
         if (!active) return;
         if (WaitForSingleObject(active->process.h,0)==WAIT_OBJECT_0) {
@@ -104,8 +113,7 @@ struct App {
             end(input::TimeOut);
             return;
         }
-        bool listening=c.phase==Listening && !c.stop && !c.cancel;
-        if (surface.wave.advance(c.samples,c.level,listening)) surface.draw(window);
+        updateWave(c);
     }
     void menu() {
         auto popup=CreatePopupMenu();
