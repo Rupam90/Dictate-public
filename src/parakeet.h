@@ -32,21 +32,54 @@ class Recognizer {
             // The input length varies. Reuse the CPU arena without keeping
             // a separate memory pattern for every encoder input shape.
             options.DisableMemPattern();
+#ifdef DICTATE_FAST_DESKTOP
+            // Avoid repacking the encoder at the start of every short prompt
+            // so load stays ~0.75 s and private RAM stays ~105 MiB.
+            options.AddConfigEntry("session.disable_prepacking","1");
+#endif
         }
         options.AddConfigEntry("session.intra_op.allow_spinning","0");
         return Ort::Session(env,(fs::path(modelDir)/file).c_str(),options);
     }
+#ifdef DICTATE_LITE
+    // Two encoder threads keep active CPU low (~9% Task Manager) on unpacked weights.
+    Ort::Session encoder=load("ready.onnx",2,true);
+#else
     Ort::Session encoder=load("ready.onnx",4,true);
+#endif
     Ort::Session decoder=load("decoder_joint.int8.onnx",1);
     MelFeatures mel;
     std::array<std::string,blank> pieces;
     // Only retain the encoder's left context and provisional tail.
     std::vector<float> audio;
-    int lastVoice=0,consumed=0;
+    int lastVoice=0,consumed=0,quietSinceVoice=0,unchangedDecodes=0;
+    bool hasVoice=false;
     size_t decodedSamples=0;
-    std::string lastText;
+    std::string prefix,lastText,lastNewText;
     float previous=0;
     State saved;
+
+    void resetUtterance(bool keepLead) {
+        if (!lastText.empty()) prefix=lastText;
+        constexpr int lead=4*frameSamples; // 320 ms rolling pre-speech lead-in
+        if (keepLead && int(audio.size())>lead)
+            audio.erase(audio.begin(),audio.end()-lead);
+        else if (!keepLead)
+            audio.clear();
+        saved={};
+        consumed=0;
+        lastVoice=0;
+        hasVoice=false;
+        quietSinceVoice=0;
+        unchangedDecodes=0;
+        lastNewText.clear();
+        decodedSamples=audio.size();
+    }
+    static std::string joinText(const std::string& a,const std::string& b) {
+        if (a.empty()) return b;
+        if (b.empty()) return a;
+        return a+" "+b;
+    }
 
     template<class T>
     Ort::Value tensor(T* data,size_t n,std::initializer_list<int64_t> dims) {
@@ -80,22 +113,55 @@ public:
         }
     }
     void add(const int16_t* samples,int n) {
+        constexpr int preSpeechCap=4*frameSamples; // 320 ms rolling pre-speech buffer
         for (int i=0;i<n;++i) {
             float value=samples[i]/32768.f;
-            // Bound silence before the first word, and skip sustained quiet
-            // after a pause. Keep one second for punctuation and context.
-            if (std::abs(int(samples[i]))<=64 && int(audio.size())-lastVoice>=rate) continue;
+            int mag=std::abs(int(samples[i]));
+            if (!hasVoice) {
+                // Keep a fresh 320 ms rolling lead-in before speech starts so soft
+                // initial consonants are preserved while faint breaths (<= 180)
+                // never trigger phantom words.
+                audio.push_back(value-0.97f*previous);
+                previous=value;
+                if (mag>180) {
+                    if (int(audio.size())>preSpeechCap)
+                        audio.erase(audio.begin(),audio.end()-preSpeechCap);
+                    hasVoice=true;
+                    lastVoice=int(audio.size());
+                    quietSinceVoice=0;
+                } else if (int(audio.size())>=2*preSpeechCap) {
+                    audio.erase(audio.begin(),audio.end()-preSpeechCap);
+                }
+                continue;
+            }
+            if (mag<=64) {
+                ++quietSinceVoice;
+                // After >= 2 s of quiet following a finalized utterance, freeze
+                // it into prefix and switch back to the rolling 320 ms pre-speech
+                // buffer so faint breaths never hallucinate and resumed speech
+                // keeps soft initial consonants on a fresh acoustic window.
+                if (quietSinceVoice>=2*rate && decodedSamples==audio.size()) {
+                    resetUtterance(true);
+                    continue;
+                }
+                if (int(audio.size())-lastVoice>=rate) continue;
+            } else {
+                quietSinceVoice=0;
+            }
             audio.push_back(value-0.97f*previous);
             previous=value;
-            if (std::abs(int(samples[i]))>64) lastVoice=int(audio.size());
+            if (mag>64) lastVoice=int(audio.size());
         }
     }
     std::string decode(bool final,size_t& completeBytes) {
         completeBytes=0;
-        if (!lastVoice || audio.size()<1600) return {};
-        bool complete=final || int(audio.size())-lastVoice>rate/2;
+        if (!hasVoice || audio.size()<1600) {
+            completeBytes=prefix.size();
+            return prefix;
+        }
+        bool complete=final || int(audio.size())-lastVoice>rate*3/5;
         if (decodedSamples==audio.size()) {
-            if (complete) completeBytes=lastText.size();
+            completeBytes=complete ? lastText.size() : prefix.size();
             return lastText;
         }
         int n=int(audio.size());
@@ -111,29 +177,63 @@ public:
             throw Error("Invalid Parakeet output");
         const float* data=encoded[0].GetTensorData<float>();
         State draft=saved;
-        // Keep 1.28 s provisional. Later windows can revise these tokens;
-        // older frames are represented by the cached recurrent state.
+        int freezeLimit=int(length)-16;
+        State safeDouble=saved,safeSingle=saved,fallback=saved,prevState=saved;
+        int cDouble=-1,cSingle=-1,cFallback=-1;
+        bool prevBlank=false;
+        // Keep at least 1.28 s provisional. Prefer freezing inside a >= 2-frame
+        // blank gap so subwords are never split and boundary tokens cannot jitter
+        // behind consumed on the next window shift.
         for (int t=consumed;t<length;++t) {
             float frame[1024];
             for (int k=0;k<1024;++k) frame[k]=data[k*shape[2]+t];
+            size_t beforeLen=draft.text.size();
             predict(draft,frame);
-            if (!final && t+1==length-16) {
-                saved=draft;
-                consumed=t+1;
+            bool emitted=draft.text.size()>beforeLen;
+            if (!final && t+1<=freezeLimit) {
+                if (!emitted) {
+                    if (prevBlank) { safeDouble=prevState; cDouble=t; }
+                    safeSingle=draft; cSingle=t+1;
+                }
+                if (t+1==freezeLimit) { fallback=draft; cFallback=t+1; }
+            } else if (!final && t==freezeLimit && !emitted && prevBlank && cDouble<t) {
+                safeDouble=prevState; cDouble=t;
             }
+            prevState=draft;
+            prevBlank=!emitted;
         }
-        // Discard only whole encoder frames. Keep 2.56 s of left context
-        // and preserve the silence timer relative to the new origin.
-        if (consumed>32) {
-            int drop=(consumed-32)*frameSamples;
+        if (!final && freezeLimit>consumed) {
+            if (cDouble>consumed) { saved=safeDouble; consumed=cDouble; }
+            else if (cSingle>consumed && freezeLimit-consumed>=4) { saved=safeSingle; consumed=cSingle; }
+            else if (cFallback>consumed && freezeLimit-consumed>=8) { saved=fallback; consumed=cFallback; }
+        }
+        // Discard only whole encoder frames and preserve the silence timer
+        // relative to the new origin. Keep 1.92 s (fast) or 2.56 s of left context.
+#ifdef DICTATE_FAST_DESKTOP
+        constexpr int maxLeft=24;
+#else
+        constexpr int maxLeft=32;
+#endif
+        if (consumed>maxLeft) {
+            int drop=(consumed-maxLeft)*frameSamples;
             audio.erase(audio.begin(),audio.begin()+drop);
-            lastVoice-=drop;
-            consumed=32;
+            lastVoice=std::max(lastVoice-drop,-rate*10);
+            consumed=maxLeft;
         }
         auto first=draft.text.find_first_not_of(' ');
+        std::string cur=first==std::string::npos ? std::string{} : cleanPhrase(draft.text.substr(first));
+        if (cur==lastNewText) ++unchangedDecodes;
+        else { lastNewText=cur; unchangedDecodes=0; }
         decodedSamples=audio.size();
-        lastText=first==std::string::npos ? std::string{} : cleanPhrase(draft.text.substr(first));
-        if (complete) completeBytes=lastText.size();
+        lastText=joinText(prefix,cur);
+        completeBytes=complete ? lastText.size() : prefix.size();
+        // In a noisy room (where abs > 64 prevents quietSinceVoice), reset the
+        // window once the transcript has been frozen for >= 2.5 s with no
+        // provisional tail left.
+        if (!final && unchangedDecodes>=8 && draft.text==saved.text && !lastText.empty()) {
+            resetUtterance(true);
+            completeBytes=prefix.size();
+        }
         return lastText;
     }
 };

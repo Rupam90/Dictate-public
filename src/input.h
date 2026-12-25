@@ -180,7 +180,13 @@ enum Result { Ok=0, Cancelled=2, FocusChanged, NoSpeech, DeviceError, InsertErro
               EngineError, Password, Busy, TimeOut };
 
 struct Keyboard {
-    static bool busy() { return modifiersDown(); }
+    static bool busy() {
+        if (modifiersDown()) return true;
+        // Let the application finish moving the caret before inserting text.
+        for (int key:{VK_LBUTTON,VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN,VK_HOME,VK_END,VK_PRIOR,VK_NEXT})
+            if (GetAsyncKeyState(key)&0x8000) return true;
+        return false;
+    }
     static bool send(INPUT* keys,size_t n) {
         return SendInput(UINT(n),keys,sizeof(INPUT))==n;
     }
@@ -199,7 +205,13 @@ public:
     }
     void keep(std::unique_ptr<Paste> value) {
         active=std::move(value);
+#ifdef DICTATE_LITE
+        until=Clock::now()+std::chrono::milliseconds(350);
+#elif defined(DICTATE_FAST_DESKTOP)
+        until=Clock::now()+std::chrono::milliseconds(300);
+#else
         until=Clock::now()+std::chrono::milliseconds(400);
+#endif
     }
     void flush() {
         while (pending()) Sleep(10);
@@ -224,7 +236,13 @@ Result deliver(const std::wstring& raw,bool terminal,HWND owner,StillFocused val
             if (Keys::busy()) return Busy;
             if (!Keys::send(chord,std::size(chord))) return InsertError;
             if (slot) slot->keep(std::move(paste));
+#ifdef DICTATE_LITE
+            else Sleep(350);
+#elif defined(DICTATE_FAST_DESKTOP)
+            else Sleep(300);
+#else
             else Sleep(400);
+#endif
             return Ok;
         }
     }

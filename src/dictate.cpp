@@ -28,6 +28,15 @@ using Error = std::runtime_error;
 constexpr int rate = 16000;
 constexpr int chunk = 1024; // 64 ms
 constexpr int updateSamples = 4 * chunk;
+#ifdef DICTATE_LITE
+// Six 64 ms blocks (384 ms) pair with 2 encoder threads and the 350 ms clipboard hold.
+constexpr int liveInterval = 6 * chunk;
+#elif defined(DICTATE_FAST_DESKTOP)
+// Five 64 ms blocks (320 ms) leave room for the 300 ms terminal clipboard hold.
+constexpr int liveInterval = 5 * chunk;
+#else
+constexpr int liveInterval = 2 * updateSamples;
+#endif
 constexpr int maxSamples = 180 * rate;
 #ifdef DICTATE_PARAKEET
 constexpr auto modelDir = "models/parakeet-unified-en-0.6b";
@@ -186,25 +195,33 @@ public:
 struct Session {
     Clock::time_point started=Clock::now();
     Recognizer engine;
-    // Wait for a second of speech context before showing the first guess.
-    int loadMs=millis(started),count=0,nextUpdate=4*updateSamples;
-    int firstMs=-1,finishMs=0,peak=0;
+    int loadMs=millis(started),count=0;
+#ifdef DICTATE_FAST_DESKTOP
+    int nextUpdate=10*chunk;
+#elif defined(DICTATE_PARAKEET)
+    int nextUpdate=3*updateSamples;
+#else
+    int nextUpdate=4*updateSamples;
+#endif
+    int firstMs=-1,finishMs=0,peak=0,updates=0;
     size_t completeBytes=0;
     std::string text;
-    void feed(const int16_t* samples,int n) {
+    void feed(const int16_t* samples,int n,bool allowDecode=true) {
         if (!n) return;
         engine.add(samples,n);
         count+=n;
         for (int i=0;i<n;++i) peak=std::max(peak,std::abs(int(samples[i])));
-        if (count>=nextUpdate) {
-            text=engine.decode(false,completeBytes);
-            if (!text.empty() && firstMs<0) firstMs=millis(started);
-#ifdef DICTATE_PARAKEET
-            nextUpdate+=count<6*updateSamples ? updateSamples : 2*updateSamples;
+        if (!allowDecode || count<nextUpdate) return;
+        text=engine.decode(false,completeBytes);
+        ++updates;
+        if (!text.empty() && firstMs<0) firstMs=millis(started);
+#ifdef DICTATE_FAST_DESKTOP
+        nextUpdate=count+(count<19*chunk ? 3*chunk : liveInterval);
+#elif defined(DICTATE_PARAKEET)
+        nextUpdate=count+(count<6*updateSamples ? updateSamples : liveInterval);
 #else
-            nextUpdate+=updateSamples;
+        nextUpdate+=updateSamples;
 #endif
-        }
     }
     void finish() {
         auto start=Clock::now();
@@ -252,14 +269,15 @@ struct Microphone {
         check(waveInStart(mic));
     }
     bool done(int index) const { return (buffers[index].header.dwFlags&WHDR_DONE)!=0; }
-    void pump(Session& session,bool draining=false) {
+    void pump(Session& session,bool draining=false,const volatile LONG* stopFlag=nullptr) {
         if (!draining && done((head+capacity-1)%capacity))
             throw Error("Audio could not keep up. Please retry with fewer busy applications.");
         for (int i=0;i<(draining?capacity:4) && done(head);++i) {
             auto& b=buffers[head];
             int n=int(b.header.dwBytesRecorded/2);
             if (n>chunk) throw Error("Invalid microphone buffer.");
-            session.feed(b.data,n);
+            bool allow=!draining && (!stopFlag || !*stopFlag);
+            session.feed(b.data,n,allow);
             if (!draining) {
                 b.header.dwBytesRecorded=0;
                 check(waveInAddBuffer(mic,&b.header,sizeof b.header));
@@ -315,11 +333,12 @@ int fromWave(const fs::path& path,bool paced) {
     if (!valid || bytes%2 || bytes>2*maxSamples || !bytes)
         throw Error("Use 16 kHz mono, signed 16-bit PCM WAV of up to 180 seconds.");
     Session session;
-    ProgressiveText progress(false),terminal(true);
+    ProgressiveText progress,terminal;
     int firstTerminal=-1;
     std::wstring draft,terminalDraft;
     auto appendTerminal=[&](const std::wstring& delta) {
         if (firstTerminal<0) firstTerminal=millis(session.started);
+        if (paced) std::cout<<"Terminal batch "<<millis(session.started)<<" ms\n";
         terminalDraft+=delta;
         return true;
     };
@@ -342,10 +361,10 @@ int fromWave(const fs::path& path,bool paced) {
             int wait=due-millis(session.started);
             if (wait>0) Sleep(DWORD(wait));
         }
-        int prior=session.nextUpdate;
+        int prior=session.updates;
         session.feed(block,int(size/2));
         bytes-=size;
-        if (session.nextUpdate!=prior) {
+        if (session.updates!=prior) {
             auto before=draft.size();
             progress.update(session.text,session.completeBytes,session.count,false,append);
             terminal.update(session.text,session.completeBytes,session.count,false,appendTerminal);

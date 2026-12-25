@@ -52,16 +52,16 @@ int dictate(Channel& c) {
     if (c.stop) return NoSpeech;
     PasteOwner owner(c.target.terminal());
     PasteSlot<> paste;
-    ProgressiveText live(owner.window!=nullptr);
+    ProgressiveText live;
     Microphone mic;
     try { mic.start(); }
     catch (...) { return DeviceError; }
     InterlockedExchange(&c.phase,Listening);
     Session session;
-    auto publish=[&](bool final) {
+    auto publish=[&](bool final,bool retry=false) {
         Result status=Ok;
-        live.update(session.text,session.completeBytes,session.count,final,[&](const std::wstring& delta) {
-            if (!final && (c.stop || paste.pending() || modifiersDown())) return false;
+        auto emit=[&](const std::wstring& delta) {
+            if (!final && (c.stop || paste.pending() || Keyboard::busy())) return false;
             if (!valid() || !field.same()) { status=FocusChanged; return false; }
             if (c.target.nativePassword()) { status=Password; return false; }
             if (!final && c.stop) return false;
@@ -69,7 +69,9 @@ int dictate(Channel& c) {
             if (status!=Ok) return false;
             InterlockedExchange(&c.inserted,1);
             return true;
-        });
+        };
+        if (retry) live.retry(session.count,emit);
+        else live.update(session.text,session.completeBytes,session.count,final,emit);
         return status;
     };
     auto lastAudio=Clock::now();
@@ -78,16 +80,16 @@ int dictate(Channel& c) {
             if (c.cancel) return Cancelled;
             if (!c.target.same()) return FocusChanged;
             paste.pending();
-            int before=session.count,priorUpdate=session.nextUpdate;
-            mic.pump(session);
+            int before=session.count,priorUpdates=session.updates;
+            mic.pump(session,false,&c.stop);
             if (session.count>before) {
                 lastAudio=Clock::now();
                 InterlockedExchange(&c.samples,session.count);
                 InterlockedExchange(&c.level,std::min(100,int(180*std::sqrt(session.peak/32768.))));
                 session.peak=0;
             }
-            if (session.nextUpdate!=priorUpdate && !c.stop) {
-                auto status=publish(false);
+            if (!c.stop) {
+                auto status=publish(false,session.updates==priorUpdates);
                 if (status!=Ok && status!=Busy) return status;
             }
             if (millis(lastAudio)>3000) return DeviceError;
@@ -101,7 +103,7 @@ int dictate(Channel& c) {
     if (session.text.empty()) return live.hasText()?Ok:NoSpeech;
     paste.flush();
     auto since=Clock::now();
-    while (modifiersDown() && millis(since)<2000 && !c.cancel) Sleep(10);
+    while (Keyboard::busy() && millis(since)<2000 && !c.cancel) Sleep(10);
     if (!valid()) return FocusChanged;
     InterlockedExchange(&c.phase,Inserting);
     return publish(true);

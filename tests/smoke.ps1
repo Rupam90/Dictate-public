@@ -1,9 +1,11 @@
-param([switch]$Stage)
+param([switch]$Stage,[switch]$FastDesktop,[switch]$Lite)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 Add-Type -AssemblyName System.Speech
 $app=Join-Path (Get-Location) 'Dictate.exe'
 if ($Stage) { $app=Join-Path (Get-Location) 'Dictate-stage.exe' }
+if ($FastDesktop) { $app=Join-Path (Get-Location) 'Dictate-fast.exe' }
+if ($Lite) { $app=Join-Path (Get-Location) 'Dictate-lite.exe' }
 $speech=New-Object System.Speech.Synthesis.SpeechSynthesizer
 $fmt=New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000,[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,[System.Speech.AudioFormat.AudioChannel]::Mono)
 $temp=Join-Path (Get-Location) ('build\speech-'+[guid]::NewGuid().ToString('N')+'.wav')

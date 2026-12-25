@@ -3,6 +3,8 @@
 /models/
 /Dictate.exe
 /Dictate-stage.exe
+/Dictate-fast.exe
+/Dictate-lite.exe
 *.wav
 *.bak
 *.obj

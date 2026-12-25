@@ -133,7 +133,7 @@ void progressChecks() {
     };
     SetWindowTextW(edit,L"before HERE after");
     SendMessageW(edit,EM_SETSEL,7,11);
-    ProgressiveText live(false);
+    ProgressiveText live;
     int sample=4*updateSamples;
     auto update=[&](const std::string& words,bool final=false) {
         live.update(words,0,sample,final,type);
@@ -145,7 +145,7 @@ void progressChecks() {
     assert(!live.hasText() && result()==L"before HERE after");
     update("Open the TypeScript file");
     assert(result()==L"before Open the after");
-    update("Open the TypeScript file and");
+    live.update("Open the TypeScript file and",0,sample-chunk,false,type);
     assert(result()==L"before Open the after"); // rate-limited
     held=true;
     update("Open the TypeScript file and run");
@@ -157,8 +157,48 @@ void progressChecks() {
     update("Open the TypeScript file, and run the tests.",true);
     assert(result()==L"before Open the TypeScript file, and run the tests. after");
 
+    // A same-field move may overlap a stable batch. Polling must neither
+    // promote tentative words nor duplicate the deferred batch on release.
+    SetWindowTextW(edit,L"left  | right");
+    SendMessageW(edit,EM_SETSEL,5,5);
+    ProgressiveText moved;
+    for (int i=3;i<=5;++i)
+        moved.update("one two three four",0,i*updateSamples,false,type);
+    assert(result()==L"left one two | right");
+    held=true;
+    for (int i=6;i<=8;++i)
+        moved.update("one two three four five six",0,i*updateSamples,false,type);
+    moved.retry(8*updateSamples,type);
+    assert(result()==L"left one two | right");
+    SendMessageW(edit,EM_SETSEL,20,20);
+    held=false;
+    moved.retry(8*updateSamples,type);
+    moved.retry(8*updateSamples,type);
+    assert(result()==L"left one two | right three four");
+    moved.update("one two three four five six",0,9*updateSamples,true,type);
+    assert(result()==L"left one two | right three four five six");
+
+    ProgressiveText cadence;
+    std::wstring batches;
+    auto collect=[&](const std::wstring& delta){ batches+=delta; return true; };
+    cadence.update("one two three",0,3*updateSamples,false,collect);
+    cadence.update("one two three four",0,4*updateSamples,false,collect);
+    cadence.retry(4*updateSamples,collect);
+    assert(batches.empty());
+    cadence.update("one two three four five",0,5*updateSamples,false,collect);
+    assert(batches==L"one two three");
+    cadence.update("one two three four five six",0,7*updateSamples,false,collect);
+    assert(batches==L"one two three four");
+#ifdef DICTATE_FAST_DESKTOP
+    // A gap shorter than liveInterval must not advance the prefix.
+    cadence.update("one two three four five six seven",0,7*updateSamples+liveInterval-chunk,false,collect);
+    assert(batches==L"one two three four");
+    cadence.update("one two three four five six seven",0,7*updateSamples+liveInterval,false,collect);
+    assert(batches==L"one two three four five");
+#endif
+
     auto replay=[](std::string first,std::string final) {
-        ProgressiveText stream(true);
+        ProgressiveText stream;
         std::wstring out;
         auto add=[&](auto& s){ out+=s; return true; };
         stream.update(first,0,4*updateSamples,false,add);
@@ -176,7 +216,7 @@ void progressChecks() {
     assert(replay(cleanPhrase("Use moon sign tiny for speech"),
                   cleanPhrase("Use Moonshine Tiny for speech."))==L"Use Moonshine Tiny for speech.");
 
-    ProgressiveText revised(false);
+    ProgressiveText revised;
     std::wstring typed;
     auto append=[&](const std::wstring& part){ typed+=part; return true; };
     for (int i=4;i<=5;++i) revised.update("Move the wave to wave.",0,i*updateSamples,false,append);
@@ -185,7 +225,7 @@ void progressChecks() {
     revised.update("Move the waveform to the top.",0,7*updateSamples,true,append);
     assert(typed==L"Move the waveform to the top.");
 
-    ProgressiveText terminal(true);
+    ProgressiveText terminal;
     std::wstring out;
     auto add=[&](const std::wstring& delta){ out+=delta; return true; };
     std::string phrase="Hello.";
@@ -194,7 +234,7 @@ void progressChecks() {
     assert(out==L"Hello.");
     terminal.update("Hello. Test this now",6,6*updateSamples,false,add);
     terminal.update("Hello. Test this now",6,7*updateSamples,false,add);
-    assert(out==L"Hello.");
+    assert(out==L"Hello."); // still needs a third matching prediction
     terminal.update("Hello. Test this now",6,8*updateSamples,false,add);
     assert(out==L"Hello. Test"); // Esc skips the unconfirmed tail
     PasteSlot<MockPaste> slot;
@@ -209,6 +249,69 @@ void progressChecks() {
     assert(part(L" last")==Ok);
     slot.flush();
     assert(clipboard==L"prior");
+    // Retry a deferred paste at the new caret without another prediction.
+    SetWindowTextW(edit,L"left  | right");
+    SendMessageW(edit,EM_SETSEL,5,5);
+    ProgressiveText pasted;
+    auto paste=[&](const std::wstring& delta){ return part(delta.c_str())==Ok; };
+    for (int i=3;i<=5;++i)
+        pasted.update("one two three",0,i*updateSamples,false,paste);
+    assert(result()==L"left one | right");
+    pasted.update("one two three four",0,7*updateSamples,false,paste);
+    assert(result()==L"left one | right");
+    SendMessageW(edit,EM_SETSEL,16,16);
+    slot.flush();
+    pasted.retry(7*updateSamples,paste);
+    assert(result()==L"left one | right two");
+    slot.flush();
+    assert(clipboard==L"prior");
+    // A retroactive punctuation change on an already-committed word must not
+    // stall stable uncommitted words, and a punctuation tweak on a confirmed
+    // uncommitted word settles after two matching decodes.
+    ProgressiveText smooth;
+    std::wstring streamed;
+    auto collectSmooth=[&](const std::wstring& delta){ streamed+=delta; return true; };
+    for (int i=3;i<=5;++i)
+        smooth.update("When I speak fast it skips",0,i*updateSamples,false,collectSmooth);
+    assert(streamed==L"When I speak fast");
+    smooth.update("When I speak fast, it skips a few words",0,7*updateSamples,false,collectSmooth);
+    assert(streamed==L"When I speak fast, it skips");
+    smooth.update("When, I speak fast, it skips a few words here",0,9*updateSamples,false,collectSmooth);
+    assert(streamed==L"When I speak fast, it skips a few");
+    // Punctuation-only tweak on an uncommitted word that already matched twice.
+    ProgressiveText punct;
+    std::wstring pOut;
+    auto collectPunct=[&](const std::wstring& delta){ pOut+=delta; return true; };
+    punct.update("speak fast it skips",0,3*updateSamples,false,collectPunct);
+    punct.update("speak fast it skips a",0,4*updateSamples,false,collectPunct);
+    punct.update("speak fast, it skips a few",0,5*updateSamples,false,collectPunct);
+    assert(pOut==L"speak");
+    punct.update("speak fast, it skips a few words",0,7*updateSamples,false,collectPunct);
+    assert(pOut==L"speak fast, it skips a");
+    // Full pause flush bypasses liveInterval and stays atomic (never emits
+    // word N-1 alone when word N is brand-new, avoiding a 400 ms clipboard split).
+    std::string paused="speak fast, it skips a few words.";
+    int pauseEmits=0;
+    auto countPunct=[&](const std::wstring& delta){ ++pauseEmits; pOut+=delta; return true; };
+    punct.update(paused,paused.size(),7*updateSamples+2*chunk,false,countPunct);
+    assert(pauseEmits==0 && pOut==L"speak fast, it skips a");
+    punct.update(paused,paused.size(),7*updateSamples+4*chunk,false,countPunct);
+    assert(pauseEmits==1 && pOut==L"speak fast, it skips a few words.");
+
+    // At 448 ms steady spacing (>= 384 ms), two matches suffice while keeping
+    // the two-word holdback intact.
+    ProgressiveText steady;
+    std::wstring sOut;
+    auto collectSteady=[&](const std::wstring& delta){ sOut+=delta; return true; };
+    steady.update("alpha beta gamma delta",0,10*chunk,false,collectSteady);
+    assert(sOut.empty());
+    steady.update("alpha beta gamma delta",0,17*chunk,false,collectSteady);
+    assert(sOut==L"alpha beta");
+    // Even without completeBytes (e.g., noisy room), an unchanged tail across
+    // 3 decodes spanning >= 960 ms flushes the final held-back words atomically.
+    steady.update("alpha beta gamma delta",0,25*chunk,false,collectSteady);
+    assert(sOut==L"alpha beta gamma delta");
+
     std::cout<<"Passed incremental selection, cadence, deferral, revisions, repeated words, pauses and final flush.\n";
 }
 }

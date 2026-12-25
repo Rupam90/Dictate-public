@@ -1,5 +1,11 @@
-param([switch]$Stage,[switch]$Test,[switch]$Tiny,[switch]$Parakeet,[switch]$MoonshineSmall)
+param([switch]$Stage,[switch]$Test,[switch]$Tiny,[switch]$Parakeet,[switch]$MoonshineSmall,[switch]$FastDesktop,[switch]$Lite)
 $ErrorActionPreference = 'Stop'
+if ($FastDesktop -and ($Stage -or $Lite -or $Tiny -or $MoonshineSmall)) {
+    throw 'FastDesktop builds a separate Parakeet executable. Omit Stage, Lite and Moonshine switches.'
+}
+if ($Lite -and ($Stage -or $Tiny -or $MoonshineSmall)) {
+    throw 'Lite builds a separate low-CPU Parakeet executable. Omit Stage and Moonshine switches.'
+}
 Set-Location -LiteralPath $PSScriptRoot
 foreach ($dir in 'runtime','build') {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -116,10 +122,12 @@ if ($Parakeet -and !(Test-PreparedEncoder)) {
     & '.\build\prepare.exe'
     if ($LASTEXITCODE -or !(Test-PreparedEncoder)) { throw 'Parakeet graph preparation failed' }
 }
-$out = if ($Stage) { 'Dictate-stage.exe' } else { 'Dictate.exe' }
+$out = if ($Lite) { 'Dictate-lite.exe' } elseif ($FastDesktop) { 'Dictate-fast.exe' } elseif ($Stage) { 'Dictate-stage.exe' } else { 'Dictate.exe' }
 $command = 'call "' + $vcvars + '" >nul && cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /MT /Ibuild /Fo:build\dictate.obj /Fe:' + $out + ' src\dictate.cpp winmm.lib user32.lib psapi.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib /link /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup'
 if ($Tiny) { $command=$command.Replace('/std:c++17','/std:c++17 /DDICTATE_TINY') }
 if ($Parakeet) { $command=$command.Replace('/std:c++17','/std:c++17 /DDICTATE_PARAKEET') }
+if ($FastDesktop -or $Lite -or ($Parakeet -and !$Stage)) { $command=$command.Replace('/std:c++17','/std:c++17 /DDICTATE_FAST_DESKTOP') }
+if ($Lite) { $command=$command.Replace('/std:c++17','/std:c++17 /DDICTATE_LITE') }
 cmd.exe /d /c $command
 if ($LASTEXITCODE) { throw 'C++ build failed' }
 if ($Test) {
@@ -128,5 +136,5 @@ if ($Test) {
     if ($LASTEXITCODE) { throw 'Test build failed' }
     & '.\build\direct.exe' "$PSScriptRoot\$out"
     if ($LASTEXITCODE) { throw 'Direct insertion tests failed' }
-    & '.\tests\smoke.ps1' -Stage:$Stage
+    & '.\tests\smoke.ps1' -Stage:$Stage -FastDesktop:$FastDesktop -Lite:$Lite
 }
