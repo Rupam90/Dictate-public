@@ -28,7 +28,13 @@ Press **Esc** to stop and discard the words still waiting for insertion. Text al
 
 Dictate inserts a single line at the caret. It never presses Enter. The first batch replaces a selection in editors that support typing over a selection. Wait until the indicator closes before editing or moving the caret.
 
-Parakeet Unified English starts decoding after about one second of audio. It checks the first three predictions 256 ms apart and then updates every 512 ms of audio. Dictate waits for three matching predictions for unfinished speech and holds back the last two words. Completed phrases need two matches. Stopping runs the final decode and flushes the remaining words. Live batches are spaced by at least 512 ms of audio in standard fields and 768 ms in Herdr and Windows Terminal. Actual delays vary with speech, model loading and processing speed.
+`Dictate.exe` uses the Parakeet Unified English INT8 model without encoder weight prepacking at startup. It runs the encoder on four threads with 1.92 s of retained left context, checks at 640, 832, 1,024 and 1,216 ms of audio, then every 320 ms, and keeps terminal clipboard pastes available for 300 ms. Actual delays vary with speech, model loading and processing speed.
+
+The `-Lite` build (`Dictate-lite.exe`) lowers active CPU by running the unpacked encoder on two threads, updating every 384 ms after 1,216 ms, and holding terminal clipboard pastes for 350 ms. The `-Stage` build (`Dictate-stage.exe`) prepacks encoder weights on startup, uses four encoder threads with 2.56 s of left context, starts decoding at 768 ms and checks every 256 ms through 1,536 ms, then every 512 ms. Run only one tray version at a time so it can register F4.
+
+All builds wait for three matching predictions (or two matches spanning at least 384 ms on slower cadences) for unfinished speech and hold back the last two words. Completed phrases need two matches, and if the remaining tail stays unchanged across three decodes spanning at least 960 ms (768 ms in `-Lite`), Dictate flushes it automatically even in room noise. During mid-recording pauses, a single trailing period is held back without using Backspace so continuing a sentence avoids a stray full stop; it is inserted with the next capitalized sentence or on F4 finish. Longer pauses (at least 2 s of quiet, or 2.5 s frozen in noise) reset the acoustic window cleanly with a 320 ms pre-speech buffer so resumed speech keeps its opening words. Stopping runs the final decode and flushes any remaining words.
+
+Dictate defers insertion while the left mouse button or a navigation key is held. Once released, a waiting batch can go to the current caret in the same field. This may include words spoken before the move. For precise placement, stop with F4 before moving the caret and start again afterward.
 
 Before comparing predictions, Dictate corrects a small set of phrases in `src/vocabulary.h`, including “moon sign tiny” and “rave file”. These rules can misinterpret literal phrases. They leave isolated words like “dining” and “rave” alone. Dictate does not automatically remove fillers, restarts or repeated words.
 
@@ -55,6 +61,7 @@ Run these commands in PowerShell from this directory. Close the tray app before 
 .\Dictate.exe --wav ".\sample.wav" | Out-Host
 .\Dictate.exe --paced-wav ".\sample.wav" | Out-Host
 powershell.exe -NoProfile -File .\build.ps1 -Parakeet -Stage -Test
+powershell.exe -NoProfile -File .\build.ps1 -Parakeet -Lite -Test
 ```
 
 Only the explicit file test prints live and final text to the console. Use a 16 kHz mono 16-bit signed PCM WAV of up to three minutes. Exit codes are 0 for speech, 2 for silence and 1 for invalid audio. The format check does not start recording.

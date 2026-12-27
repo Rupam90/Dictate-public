@@ -1,4 +1,5 @@
 #pragma once
+#include <cwctype>
 #include <sstream>
 
 // Snapshots contain the whole utterance. Only advance after the target
@@ -21,6 +22,17 @@ class ProgressiveText {
         while (word.size()>1 && wcschr(L".,!?;:",word.back())) word.pop_back();
         for (auto& ch:word) ch=wchar_t(std::towlower(ch));
         return word;
+    }
+    static bool hasHeldPeriod(const std::wstring& word) {
+        return word.size()>1 && word.back()==L'.' && word[word.size()-2]!=L'.' &&
+            !(word.size()>=4 && word[word.size()-3]==L'.' && std::iswalpha(word[word.size()-2]));
+    }
+    static bool startsSentence(const std::wstring& word) {
+        for (wchar_t ch:word) {
+            if (std::iswalpha(ch)) return std::iswupper(ch)!=0;
+            if (std::iswdigit(ch)) return false;
+        }
+        return false;
     }
     // If an old word changes, align the last committed boundary to the new
     // wording. A straight word count would repeat or omit the following word
@@ -147,17 +159,17 @@ public:
             if (fullComplete && end<now.size()) return;
             if ((end<=begin && !tailPunct) || (!(fullComplete || tailFrozen) && samples-lastSent<liveInterval)) return;
         }
-        send(now,end,samples,emit);
+        send(now,end,samples,emit,final);
     }
     // Retry only the prefix already verified by distinct recognition updates.
     // A newer snapshot supersedes it. Polling must never count as a match.
     template<class Emit>
     void retry(int samples,Emit emit) {
-        if (pendingEnd) send(previous,pendingEnd,samples,emit);
+        if (pendingEnd) send(previous,pendingEnd,samples,emit,false);
     }
 private:
     template<class Emit>
-    void send(const Words& now,size_t end,int samples,Emit emit) {
+    void send(const Words& now,size_t end,int samples,Emit emit,bool final) {
         pendingEnd=0;
         size_t begin=boundary(now);
         if (begin>end || !end) return;
@@ -168,17 +180,24 @@ private:
             const auto& old=reference[committed-1];
             const auto& next=now[begin-1];
             if (next.size()>old.size() && next.compare(0,old.size(),old)==0 &&
-                next.find_first_not_of(L".,!?;:",old.size())==std::wstring::npos)
-                delta=next.substr(old.size());
+                next.find_first_not_of(L".,!?;:",old.size())==std::wstring::npos) {
+                auto suffix=next.substr(old.size());
+                bool heldDot=suffix==L"." && hasHeldPeriod(next);
+                if (!heldDot || (end>begin ? startsSentence(now[begin]) : final))
+                    delta=std::move(suffix);
+            }
         }
+        bool holdLast=!final && end>begin && hasHeldPeriod(now[end-1]);
         for (size_t i=begin;i<end;++i) {
             if (committed || i>begin) delta+=L' ';
-            delta+=now[i];
+            if (holdLast && i+1==end) delta.append(now[i],0,now[i].size()-1);
+            else delta+=now[i];
         }
         if (delta.empty()) return;
         if (!emit(delta)) { pendingEnd=end; return; }
         committed=end;
         reference=now;
+        if (holdLast) reference[end-1].pop_back();
         lastSent=samples;
     }
 };
