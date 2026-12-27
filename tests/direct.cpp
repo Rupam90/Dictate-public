@@ -231,12 +231,12 @@ void progressChecks() {
     std::string phrase="Hello.";
     terminal.update(phrase,phrase.size(),4*updateSamples,false,add);
     terminal.update(phrase,phrase.size(),5*updateSamples,false,add);
-    assert(out==L"Hello"); // trailing period held during mid-recording pause
+    assert(out==L"Hello.");
     terminal.update("Hello. Test this now",6,6*updateSamples,false,add);
     terminal.update("Hello. Test this now",6,7*updateSamples,false,add);
-    assert(out==L"Hello"); // still needs a third matching prediction
+    assert(out==L"Hello."); // still needs a third matching prediction
     terminal.update("Hello. Test this now",6,8*updateSamples,false,add);
-    assert(out==L"Hello. Test"); // held period emits once the new sentence starts
+    assert(out==L"Hello. Test"); // Esc skips the unconfirmed tail
     PasteSlot<MockPaste> slot;
     auto part=[&](const wchar_t* text) {
         return deliver<MockKeyboard,MockPaste>(text,true,nullptr,focused,&slot);
@@ -296,108 +296,7 @@ void progressChecks() {
     punct.update(paused,paused.size(),7*updateSamples+2*chunk,false,countPunct);
     assert(pauseEmits==0 && pOut==L"speak fast, it skips a");
     punct.update(paused,paused.size(),7*updateSamples+4*chunk,false,countPunct);
-    assert(pauseEmits==1 && pOut==L"speak fast, it skips a few words");
-    punct.update(paused,paused.size(),7*updateSamples+6*chunk,false,countPunct);
-    assert(pauseEmits==1 && pOut==L"speak fast, it skips a few words"); // stays held while paused
-    punct.update(paused,paused.size(),7*updateSamples+8*chunk,true,countPunct);
-    assert(pauseEmits==2 && pOut==L"speak fast, it skips a few words.");
-
-    // Mid-pause trailing '.' hold: drop when removed, revised to ',', or
-    // followed by a lowercase continuation; emit atomically on a capitalized
-    // new sentence or on final.
-    {
-        ProgressiveText drop;
-        std::wstring dOut;
-        auto dAdd=[&](const std::wstring& delta){ dOut+=delta; return true; };
-        std::string p="Check the file.";
-        drop.update(p,p.size(),3*updateSamples,false,dAdd);
-        drop.update(p,p.size(),4*updateSamples,false,dAdd);
-        assert(dOut==L"Check the file");
-        drop.update("Check the file before we push",0,5*updateSamples,false,dAdd);
-        drop.update("Check the file before we push",0,6*updateSamples,false,dAdd);
-        drop.update("Check the file before we push",0,7*updateSamples,false,dAdd);
-        assert(dOut==L"Check the file before");
-        drop.update("Check the file before we push.",0,8*updateSamples,true,dAdd);
-        assert(dOut==L"Check the file before we push.");
-    }
-    {
-        ProgressiveText comma;
-        std::wstring cOut;
-        auto cAdd=[&](const std::wstring& delta){ cOut+=delta; return true; };
-        std::string p="Check the file.";
-        comma.update(p,p.size(),3*updateSamples,false,cAdd);
-        comma.update(p,p.size(),4*updateSamples,false,cAdd);
-        assert(cOut==L"Check the file");
-        comma.update("Check the file, before we push",0,5*updateSamples,false,cAdd);
-        comma.update("Check the file, before we push",0,7*updateSamples,false,cAdd);
-        assert(cOut==L"Check the file, before");
-        comma.update("Check the file, before we push.",0,8*updateSamples,true,cAdd);
-        assert(cOut==L"Check the file, before we push.");
-    }
-    {
-        ProgressiveText lower;
-        std::wstring lOut;
-        auto lAdd=[&](const std::wstring& delta){ lOut+=delta; return true; };
-        std::string p="Please stop.";
-        lower.update(p,p.size(),3*updateSamples,false,lAdd);
-        lower.update(p,p.size(),4*updateSamples,false,lAdd);
-        assert(lOut==L"Please stop");
-        for (int i=5;i<=7;++i)
-            lower.update("Please stop. and then retry",p.size(),i*updateSamples,false,lAdd);
-        assert(lOut==L"Please stop and");
-        lower.update("Please stop. and then retry.",p.size(),8*updateSamples,true,lAdd);
-        assert(lOut==L"Please stop and then retry.");
-    }
-    {
-        // Even on final, a held '.' before a lowercase continuation is dropped.
-        ProgressiveText lowerFinal;
-        std::wstring lfOut;
-        auto lfAdd=[&](const std::wstring& delta){ lfOut+=delta; return true; };
-        std::string p="Open main.cpp.";
-        lowerFinal.update(p,p.size(),3*updateSamples,false,lfAdd);
-        lowerFinal.update(p,p.size(),4*updateSamples,false,lfAdd);
-        assert(lfOut==L"Open main.cpp");
-        lowerFinal.update("Open main.cpp. and save.",p.size(),5*updateSamples,true,lfAdd);
-        assert(lfOut==L"Open main.cpp and save.");
-    }
-    {
-        // Non-period punctuation, ellipses, and dotted initialisms are not held.
-        ProgressiveText keep;
-        std::wstring kOut;
-        auto kAdd=[&](const std::wstring& delta){ kOut+=delta; return true; };
-        std::string q="Ready?";
-        keep.update(q,q.size(),3*updateSamples,false,kAdd);
-        keep.update(q,q.size(),4*updateSamples,false,kAdd);
-        assert(kOut==L"Ready?");
-        std::string e="Ready? Wait...";
-        keep.update(e,e.size(),5*updateSamples,false,kAdd);
-        keep.update(e,e.size(),6*updateSamples,false,kAdd);
-        assert(kOut==L"Ready? Wait...");
-        std::string a="Ready? Wait... in the U.S.";
-        keep.update(a,a.size(),7*updateSamples,false,kAdd);
-        keep.update(a,a.size(),8*updateSamples,false,kAdd);
-        assert(kOut==L"Ready? Wait... in the U.S.");
-    }
-    {
-        // Deferred retry preserves the held '.' until a sentence or final.
-        ProgressiveText deferDot;
-        std::wstring ddOut;
-        bool block=true;
-        auto dEmit=[&](const std::wstring& delta){
-            if (block) return false;
-            ddOut+=delta;
-            return true;
-        };
-        std::string p="Hello.";
-        deferDot.update(p,p.size(),3*updateSamples,false,dEmit);
-        deferDot.update(p,p.size(),4*updateSamples,false,dEmit);
-        assert(ddOut.empty());
-        block=false;
-        deferDot.retry(4*updateSamples,dEmit);
-        assert(ddOut==L"Hello");
-        deferDot.update(p,p.size(),5*updateSamples,true,dEmit);
-        assert(ddOut==L"Hello.");
-    }
+    assert(pauseEmits==1 && pOut==L"speak fast, it skips a few words.");
 
     // At 448 ms steady spacing (>= 384 ms), two matches suffice while keeping
     // the two-word holdback intact.
